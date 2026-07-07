@@ -1,0 +1,48 @@
+[build-system]
+# torch must be importable at build time to compile the CUDA extension.
+# We intentionally do NOT list torch in build requires: building in an
+# isolated env would pull a wheel that may mismatch the user's installed
+# torch/CUDA. Install with:  pip install . --no-build-isolation
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cucollide"
+version = "0.1.0"
+description = "GPU BVH broadphase + IPC barrier collision forces for PyTorch (CUDA)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [{ name = "cucollide contributors" }]
+keywords = [
+    "cuda", "bvh", "collision-detection", "ipc", "cloth-simulation",
+    "pytorch", "gpu", "physics",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+# torch is a hard runtime dependency but is deliberately not pinned here:
+# the user's torch build must match their CUDA toolkit. See README install
+# section. ninja is needed only for the JIT fallback path.
+dependencies = []
+
+[project.optional-dependencies]
+# trimesh is only needed for make_sphere_collider / make_collider_from_obj.
+mesh = ["trimesh"]
+dev = ["pytest", "trimesh", "ninja"]
+
+[project.urls]
+Homepage = "https://github.com/USER/cucollide"
+Issues = "https://github.com/USER/cucollide/issues"
+
+[tool.setuptools]
+packages = ["cucollide", "cucollide._ext"]
+
+[tool.setuptools.package-data]
+"cucollide._ext" = ["sources/*.cu", "sources/*.cuh", "sources/*.cpp"]
