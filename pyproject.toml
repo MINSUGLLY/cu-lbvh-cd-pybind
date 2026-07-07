@@ -8,15 +8,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cucollide"
-version = "0.1.0"
-description = "GPU BVH broadphase + IPC barrier collision forces for PyTorch (CUDA)"
+version = "0.2.0"
+description = "GPU mesh collision-detection (BVH broadphase + distance / signed-distance queries) for PyTorch (CUDA)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.9"
 authors = [{ name = "cucollide contributors" }]
 keywords = [
-    "cuda", "bvh", "collision-detection", "ipc", "cloth-simulation",
-    "pytorch", "gpu", "physics",
+    "cuda", "bvh", "collision-detection", "distance-query",
+    "signed-distance", "mesh", "pytorch", "gpu", "physics",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -33,8 +33,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# trimesh is only needed for make_sphere_collider / make_collider_from_obj.
-mesh = ["trimesh"]
+# The library itself takes plain (verts, faces) tensors and needs no mesh lib;
+# trimesh is only used by the examples and test suite.
 dev = ["pytest", "trimesh", "ninja"]
 
 [project.urls]

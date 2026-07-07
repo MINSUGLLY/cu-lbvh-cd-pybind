@@ -1,19 +1,23 @@
 # Algorithms
 
-An end-to-end `compute_force` call runs four GPU stages:
+`cucollide` performs collision **detection** — distances and penetration between
+a query (points or another mesh) and a triangle mesh. A distance query runs
+three GPU stages:
 
 ```
-positions ─► 1. LBVH build ─► 2. broadphase ─► 3. exact distance ─► 4. barrier force
-             (bvh.cu)          (broadphase.cu)   (distance.cuh)       (ipc_force.cu)
+positions ─► 1. LBVH build ─► 2. broadphase ─► 3. exact distance / signed distance
+             (bvh.cu)          (broadphase.cu)   (distance.cuh, dmin.cu, closest_point.cu)
 ```
+
+The output is per-primitive distances (or a signed distance + normal).
 
 ## 1. LBVH construction (`bvh.cu`)
 
 Per `build(pos, faces)` call, five kernels / device passes:
 
 1. **Primitive AABBs** — one thread per face; the box absorbs both `pos` and
-   `pos_pred` (swept AABB for CCD-style use; the Python wrapper passes them
-   equal), plus a fixed 1e-4 margin.
+   `pos_pred` (a swept AABB slot; the Python wrapper passes them equal for a
+   static mesh), plus a fixed 1e-4 margin.
 2. **Scene AABB** — `cub::DeviceReduce` over primitive AABBs.
 3. **Morton codes** — AABB centers normalized to the scene box, quantized to
    10 bits/axis, interleaved to 30-bit codes (`expandBits`).
@@ -22,107 +26,100 @@ Per `build(pos, faces)` call, five kernels / device passes:
    one thread per internal node determines its range/split from common prefix
    lengths of the sorted codes. Duplicate Morton codes are disambiguated by
    appending the primitive index below the code (`mergeIdx`), which guarantees
-   strictly increasing keys — degenerate scenes (all-equal codes) still build
-   a valid (if unbalanced) tree.
-6. **AABB refit** (`k_MergeUp`) — one thread per leaf walks toward the root;
-   at each internal node the first-arriving child thread stores its AABB and
-   retires, the second merges both and continues (atomicMax on a per-node
-   flag). The same flags accumulate tree depth, exposed as `max_stack_size()`.
+   strictly increasing keys — degenerate scenes (all-equal codes) still build a
+   valid (if unbalanced) tree.
+6. **AABB refit** (`k_MergeUp`) — one thread per leaf walks toward the root; at
+   each internal node the first-arriving child thread stores its AABB and
+   retires, the second merges both and continues (atomicMax on a per-node flag).
+   The same flags accumulate tree depth, exposed as `max_stack_size()`.
 
 Nodes are 64-byte aligned (`BVHNode64`): child indices + fence + both child
-AABBs in one cache line; bit 31 of a child index marks a leaf, whose payload
-is the position in the sorted-primitive array (`getObjIDs()` maps back to the
+AABBs in one cache line; bit 31 of a child index marks a leaf, whose payload is
+the position in the sorted-primitive array (`getObjIDs()` maps back to the
 original face id).
 
-All buffers are sized once at `init(max_primitives)`; rebuilds reuse them, so
-a per-frame `build()` performs no allocation.
+All buffers are sized once at `init(max_primitives)`; rebuilds reuse them, so a
+per-frame `build()` performs no allocation. The Karras topology is verified
+correct.
 
 ## 2. Broadphase (`broadphase.cu`)
 
 One thread per query primitive, iterative stack traversal (depth 64):
 
-- `query_candidate_pairs(query_pos, d_hat, max_pairs)` — point vs. face-AABB,
-  the AABB inflated by `d_hat`. Emits `(vertex_id, face_id)`.
-- `query_edge_edge_pairs(query_edge_pos, d_hat, max_pairs)` — the query edge's
-  AABB vs. leaf AABB (leaves are collider edges via the `[a, b, b]` trick).
-  Emits `(query_edge_id, collider_edge_id)`.
+- `query_candidate_pairs(query_pos, radius, max_pairs)` — point vs. face-AABB,
+  the AABB inflated by `radius`. Emits `(point_id, face_id)`.
+- `query_edge_edge_pairs(query_edge_pos, radius, max_pairs)` — the query edge's
+  AABB vs. leaf AABB (leaves are mesh edges via the `[a, b, b]` degenerate-face
+  trick). Emits `(query_edge_id, mesh_edge_id)`.
 
-Hits are compacted with a global `atomicAdd`; if the count exceeds
-`max_pairs`, extra hits are counted but not written, and the host raises so
-callers can retry with a larger cap. Broadphase output is a superset of the
-true active set — stage 3/4 recompute exact distances, so false positives
-cost time, never correctness.
+Hits are compacted with a global `atomicAdd`; if the count exceeds `max_pairs`,
+extra hits are counted but not written, and the host raises so callers can retry
+with a larger cap. Broadphase output is a **superset** of the true close-contact
+set — stage 3 recomputes exact distances, so false positives cost time, never
+correctness.
 
 ## 3. Exact distances (`distance.cuh`)
 
-Squared distances `d²` and analytic gradients `∂d²/∂x` for both IPC stencils,
-following the IPC Toolkit's region classification:
+Squared distances `d²` for both contact stencils, using a standard region
+classification (a distance-type classifier that picks which sub-feature is
+closest):
 
 - **Point–triangle**: classify the closest feature (3 vertex regions, 3 edge
   regions, interior) with edge-plane parameter tests, then dispatch to
   point-point / point-line / point-plane primitives.
-- **Edge–edge**: 9 regions (4 vertex-vertex, 4 vertex-edge, 1 interior)
-  via the segment-segment closest-point parameterization, with a dedicated
-  near-parallel branch (cross-product threshold 1e-20 relative).
+- **Edge–edge**: 9 regions (4 vertex-vertex, 4 vertex-edge, 1 interior) via the
+  segment-segment closest-point parameterization, with a dedicated near-parallel
+  branch (cross-product threshold 1e-20 relative).
 
-Gradients are returned as 12 floats over the 4 stencil vertices
-(`(p, t0, t1, t2)` or `(ea0, ea1, eb0, eb1)`), assembled from the primitive
-gradients by a slot map. Degenerate inputs (zero-length edges, zero-area
-triangles) fall through to lower-order primitives via ~1e-16 denominator
-guards.
+Degenerate inputs (zero-length edges, zero-area triangles) fall through to
+lower-order primitives via ~1e-16 denominator guards. The distance-type
+classifier and the underlying distance primitives are verified correct.
 
-## 4. IPC barrier force (`ipc_force.cu`)
+## 4. Distance reduction (`dmin.cu`, `closest_point.cu`)
 
-For each candidate pair with `d² < d_hat²`:
+The narrow-phase kernels reduce broadphase pairs to per-primitive results:
 
-```
-B(d²)  = -κ (d² − d_hat²)² log(d² / d_hat²)          (energy)
-B'(d²) = -κ [2(d² − d_hat²) log(d²/d_hat²) + (d² − d_hat²)²/d²]
-F_v    = −B'(d²) · ∂d²/∂x_v                           (per stencil vertex)
-```
+- **`compute_pt_dmin`** — per query vertex, `atomicMin` of the exact
+  point-triangle distance over its `(query_v, mesh_f)` pairs. Result is
+  initialized to the sentinel `r_init`; a vertex with no candidate keeps
+  `r_init`. Used by `MeshCollider.query_distance`.
+- **`compute_ee_dmin`** — per query edge, `atomicMin` of the exact edge-edge
+  distance over its `(query_e, mesh_e)` pairs. Used by
+  `MeshCollider.query_edge_distance`.
+- **`compute_pt_dmin_face_side`** — per query face, `atomicMin` of the exact
+  point-triangle distance from the *mesh's* vertices to that face (the reverse
+  direction — catches a sharp mesh vertex sliding over a query face without any
+  query vertex coming close). Used by `MeshCollider.query_face_distance`.
 
-`B` is C² at the `d = d_hat` cutoff and → ∞ as `d → 0`. `d²` is clamped at
-1e-12 so penetrating-to-zero configurations produce large-but-finite forces.
+Together the point-triangle, edge-edge, and face-side reductions cover every
+contact primitive between two triangle meshes.
 
-Scatter policy:
+## 5. Signed distance / penetration (`closest_point.cu`)
 
-| kernel | stencil slots scattered | use |
-|---|---|---|
-| `compute_ipc_force` | query vertex only (slot 0) | cloth vs. kinematic collider (PT) |
-| `compute_ipc_ee_force` | garment edge endpoints (slots 0, 1) | cloth vs. kinematic collider (EE) |
-| `compute_ipc_pt_force_self` | all 4 | self-collision (PT), Newton's 3rd law |
-| `compute_ipc_ee_force_self` | all 4 | self-collision (EE), Newton's 3rd law |
+`compute_pt_signed_distance` (used by `MeshCollider.query_signed_distance`)
+answers "is this point inside the mesh, and how deep":
 
-For the self-collision kernels the caller must pre-filter pairs (done by
-`SelfCollision` in Python): PT drops pairs where the vertex belongs to the
-face; EE drops pairs sharing a vertex and dedups `(a,b)/(b,a)` to `a < b`.
+1. **Pair pass** — for each `(query_v, mesh_f)` pair, `atomicMin` on a packed
+   `(d², face_id)` `uint64` to find the closest face per query vertex.
+2. **Vertex pass** — recover the signed *plane* distance to the winning face
+   (positive on the outward side of the CCW-oriented face, negative inside) and
+   the unit outward normal.
 
-## OGC trust region (`dmin.cu`, `closest_point.cu`, `ogc.py`)
+Vertices with no candidate within the broadphase radius receive
+`(sd = +inf, normal = (0,0,0), face_id = -1)`.
 
-Implements the displacement bound from *Offset Geometric Contact*
-(Chen et al., SIGGRAPH 2025): if the current state is penetration-free and
-every vertex moves less than `b[v] = γ_p · dmin[v]` with `γ_p < 0.5`, the next
-state is also penetration-free.
-
-- `MeshCollider.query_dmin(...)` → per-vertex PT dmin, per-edge EE dmin, and
-  per-face reverse-PT dmin (collider vertices vs. cloth faces — catches a
-  cloth face sliding over a sharp collider vertex). Implemented as
-  atomic-min of exact distances over broadphase pairs, sentinel `r_search`.
-- `compute_ogc_bound(...)` aggregates the three fields to vertices
-  (scatter-min over incidence) and multiplies by `γ_p`.
-- `truncate_displacement(...)` isotropically rescales `X_next − X_curr` to the
-  bound.
-- `MeshCollider.query_signed_distance()` + `project_out_of_collider(...)`
-  handle the recovery case (a kinematic collider stepping *through* cloth):
-  closest collider face per vertex (atomic-min on a packed
-  `(d², face_id)` uint64), signed plane distance + outward CCW normal, and a
-  push to the `γ_offset` shell.
+Winding matters here and only here: the sign follows the counter-clockwise
+face orientation, so the mesh must be consistently CCW-wound and outward-oriented
+for the sign to be meaningful (see [mesh_format.md](mesh_format.md)). Because the
+distance is measured to the winning face's *plane*, it underestimates near sharp
+features (where the closest feature is a vertex or edge) — it is a penetration
+signal, not an exact signed-distance field.
 
 ## Numerical characteristics
 
 - All math is `float32`, compiled with `--use_fast_math`.
-- Force accumulation via `atomicAdd` → run-to-run bitwise reproducibility is
-  not guaranteed (addition-order differences ~1e-7 relative).
-- Gradient formulas are validated against central finite differences in the
-  test suite / review harness; classifier regions are exercised one-by-one in
-  `tests/test_corners.py` (sections C and D).
+- Distance reductions use `atomicMin`, which is order-independent — the min is
+  the same regardless of pair processing order.
+- The distance-type classifier regions are exercised one-by-one in
+  `tests/test_corners.py` (sections C and D); the distance primitives are
+  validated against reference values in the test suite / review harness.

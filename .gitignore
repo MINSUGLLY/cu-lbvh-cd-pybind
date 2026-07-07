@@ -23,3 +23,18 @@ dist/
 
 # JIT build artifacts (if TORCH_EXTENSIONS_DIR is pointed here)
 .torch_extensions/
+
+# Local virtual environments
+.venv/
+venv/
+env/
+
+# Logs / notebook checkpoints / misc caches
+*.log
+.ipynb_checkpoints/
+
+# Internal / development docs — not part of the shipped package.
+# User-facing docs live in README.md / README_zh.md / docs/.
+CLAUDE.md
+HANDOFF.md
+KNOWN_ISSUES.md

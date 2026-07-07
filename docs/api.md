@@ -1,119 +1,167 @@
 # API reference
 
+`cucollide` is a **collision-detection** toolkit: build an LBVH over a triangle
+mesh, then query points or another mesh against it for distances, penetration
+(signed distance), and broadphase candidate pairs — all as GPU tensors.
+
+Top-level exports (`import cucollide`):
+
+```python
+BVH, MeshCollider, enumerate_unique_edges,
+compute_pt_dmin, compute_ee_dmin, compute_pt_dmin_face_side, compute_pt_signed_distance
+```
+
+`cucollide.__version__ == "0.2.0"`.
+
 Conventions used below:
 
-- **`N`** cloth/garment vertices, **`E_g`** garment edges, **`F_g`** garment faces
-- **`V_c`** collider vertices, **`F_c`** collider faces, **`E_c`** collider edges
-- "float" = `float32` CUDA tensor, "int" = `int32` CUDA tensor (the Python
-  layer auto-converts dtype/device; the raw `cucollide._ext.*` kernels do not)
-- `garment_*` naming is historical: read it as "the query/dynamic mesh".
+- **`N`** query points, **`E`** query edges, **`F_q`** query faces
+- **`V`** mesh vertices, **`F`** mesh faces, **`E_m`** mesh edges
+- "float" = `float32` CUDA tensor, "int" = `int32` CUDA tensor. The high-level
+  Python layer (`MeshCollider`, `BVH`) auto-converts dtype/device and calls
+  `.contiguous()`; the raw `cucollide._ext.*` kernels do **not** — they raise on
+  wrong dtype/device/contiguity.
+- `radius` (broadphase AABB inflation) and `r_search` (narrow-phase search /
+  sentinel distance) are in **world units**.
 
 ---
 
 ## MeshCollider
 
-One-sided collider: a triangle mesh (kinematic — receives no force) with a
-face BVH, an internal edge BVH, and IPC force evaluation against query
-vertices/edges.
+A triangle mesh (rest pose + per-frame pose state) with a face BVH and an
+internal edge BVH. It answers narrow-phase detection queries against the mesh:
+unsigned point→mesh distance, signed distance + outward normal, edge→mesh-edge
+distance, face-side distance, and raw broadphase candidate pairs.
 
 ```python
-MeshCollider(rest_verts, faces, kappa, d_hat, device="cuda")
+MeshCollider(verts, faces, device="cuda")
 ```
 
 | arg | type | meaning |
 |---|---|---|
-| `rest_verts` | `[V_c, 3]` float | rest-pose vertices |
-| `faces` | `[F_c, 3]` int, `F_c ≥ 2` | triangles |
-| `kappa` | float | barrier stiffness κ |
-| `d_hat` | float | activation distance (world units) |
+| `verts` | `[V, 3]` float | rest-pose vertices |
+| `faces` | `[F, 3]` int, `F ≥ 2` | triangles (BVH requires ≥ 2) |
+| `device` | str | target CUDA device (default `"cuda"`) |
+
+Face indices are range-checked against `V` at construction (out-of-range indices
+would cause an illegal memory access in the kernels) → `ValueError` if invalid.
 
 ### Pose
 
 ```python
 collider.set_pose(transform=T)   # [4, 4] rigid transform applied to REST verts
-collider.set_pose(verts=V)       # [V_c, 3] explicit current positions
+collider.set_pose(verts=V)       # [V, 3] explicit current positions
 collider.translate(c)            # shortcut: cur = rest + c  (absolute, not cumulative)
 ```
 
-Note `set_pose(transform=...)` and `translate` are **absolute with respect to
-the rest pose** — calling `translate(c)` twice leaves the collider at `rest + c`,
-not `rest + 2c`. BVHs are lazily rebuilt on the next query after any pose change.
+Exactly one of `transform` / `verts` must be given to `set_pose`. Both
+`set_pose(transform=...)` and `translate` are **absolute with respect to the
+rest pose** — calling `translate(c)` twice leaves the collider at `rest + c`,
+not `rest + 2c`. The face BVH (and, lazily, the edge BVH) is rebuilt on the next
+query after any pose change.
 
-### Force
-
-```python
-force = collider.compute_force(garment_pos)                       # PT only
-force = collider.compute_force(garment_pos, garment_edges=edges)  # PT + EE
-```
-
-Returns `[N, 3]` float force on the garment vertices (collider side absorbs
-nothing). Zero rows outside the barrier zone.
-
-### Distance queries (OGC helpers)
+### Distance queries
 
 ```python
-dmin_v, dmin_eg, dmin_t = collider.query_dmin(
-    garment_pos, garment_edges=None, garment_faces=None,
-    r_search=0.05, max_pairs=None)
+dmin = collider.query_distance(points, r_search=0.05, max_pairs=None)   # [N] float
 ```
 
-Per-primitive **unsigned** min distance to the collider, capped at `r_search`
-(primitives with no candidate within `r_search` return exactly `r_search`):
-
-- `dmin_v [N]` — vertex → closest collider face (PT)
-- `dmin_eg [E_g] | None` — edge → closest collider edge (EE)
-- `dmin_t [F_g] | None` — cloth face → closest collider *vertex* (reverse PT;
-  builds a transient cloth-face BVH per call)
+Per-point **unsigned** min point-triangle distance to the closest mesh face
+within `r_search`. Points with no face within `r_search` return exactly
+`r_search` (the sentinel).
 
 ```python
-sd, normal, face_id = collider.query_signed_distance(
-    garment_pos, r_search=0.05, max_pairs=None)
+dmin = collider.query_edge_distance(edge_points, edges, r_search=0.05, max_pairs=None)  # [E] float
 ```
 
-Closest-collider-face signed **plane** distance per garment vertex
-(`sd [N]`, positive outside for CCW-wound colliders), unit outward normal
-`[N, 3]`, winning face id `[N]` int (`-1`, `sd=+inf`, `normal=0` when nothing
-within `r_search`). Note: this is the distance to the winning face's *plane* —
-near sharp features (closest feature is a vertex/edge) it underestimates the
-true distance; intended for penetration recovery, not as an SDF.
+Per-query-edge **unsigned** min edge-edge distance to the closest mesh edge
+within `r_search` (sentinel `r_search` if none).
+
+- `edge_points` — `[P, 3]` positions the `edges` index into.
+- `edges` — `[E, 2]` int indices into `edge_points`.
+
+Raises `ValueError` if the mesh has fewer than 2 edges (no edge BVH to query).
+
+```python
+dmin_t = collider.query_face_distance(query_verts, query_faces, r_search=0.05, max_pairs=None)  # [F_q] float
+```
+
+Face-side unsigned distance: per query-mesh face, the minimum point-triangle
+distance from **this** mesh's vertices to that face (sentinel `r_search` if
+none). This complements `query_distance` (query points vs mesh faces): it
+catches the case where one of this mesh's sharp vertices slides over a query face
+without any query vertex coming close. A transient BVH over `query_faces` is
+rebuilt each call (the query mesh may deform); `query_faces` must have `F_q ≥ 2`.
+
+```python
+sd, normal, face_id = collider.query_signed_distance(points, r_search=0.05, max_pairs=None)
+```
+
+Per query point within `r_search` of any mesh face: the **signed** distance to
+the closest face's plane (positive on the outward side of the CCW-oriented face,
+negative inside) and the unit outward normal.
+
+- `sd` — `[N]` float (negative = inside, positive = outside).
+- `normal` — `[N, 3]` float, unit outward CCW normal.
+- `face_id` — `[N]` int, winning face id.
+
+Points with no face within `r_search` get `(+inf, (0,0,0), -1)`. Signed distance
+requires a consistently CCW-wound, outward-oriented mesh (see
+[mesh_format.md](mesh_format.md)); on inconsistent winding the sign is
+unreliable. Note the distance is to the winning face's *plane* — near sharp
+features (closest feature is a vertex or edge) it underestimates the true
+distance, so treat it as a penetration signal, not an exact SDF.
+
+### Broadphase
+
+```python
+pairs = collider.query_candidate_pairs(points, radius, max_pairs=None)   # [M, 2] int
+```
+
+Raw broadphase: `(point_idx, face_idx)` candidate pairs whose face AABB
+(inflated by `radius`) overlaps the query point. A superset of the true
+close-contact set — narrow-phase distance kernels recompute exact distances, so
+false positives cost time, never correctness.
 
 ### Misc
 
 ```python
-collider.verts            # [V_c, 3] current positions (read-only view)
-collider.faces            # [F_c, 3]
-collider.collider_edges() # [E_c, 2] deduplicated edges
-collider.export_obj(path) # dump current pose as OBJ
-collider.kappa, collider.d_hat   # mutable floats
+collider.verts            # [V, 3] current positions (property, read-only view)
+collider.faces            # [F, 3] int (property)
+collider.mesh_edges()     # [E_m, 2] int deduplicated, canonicalized edges
 ```
 
-### Factories
+### Usage
 
 ```python
-make_sphere_collider(radius, kappa, d_hat, subdivisions=4, device="cuda")
-make_collider_from_obj(obj_path, kappa, d_hat, device="cuda")
+import torch, cucollide
+
+verts = ...  # [V, 3] float32 cuda
+faces = ...  # [F, 3] int32 cuda, F >= 2
+collider = cucollide.MeshCollider(verts, faces)
+
+pts = torch.rand(1000, 3, device="cuda")
+d   = collider.query_distance(pts, r_search=0.05)        # [1000] unsigned distance
+sd, n, fid = collider.query_signed_distance(pts, r_search=0.05)
+inside = sd < 0                                            # penetrating points
 ```
 
-Both require `trimesh` (imported lazily).
+Mesh generation and file loading live in the caller — `cucollide` takes plain
+`(verts, faces)` tensors. Any source works (`trimesh`, `open3d`, `pytorch3d`,
+your own loader); e.g. `trimesh.load(path, force="mesh")` → `MeshCollider(v, f)`.
 
 ---
 
-## SelfCollision
-
-Two-sided cloth-vs-cloth IPC force. Topology (faces, derived unique edges) is
-fixed at construction; both BVHs are rebuilt on every `compute_force` call.
+## enumerate_unique_edges
 
 ```python
-SelfCollision(cloth_faces, kappa, d_hat, device="cuda",
-              max_pt_pairs=None, max_ee_pairs=None)
-
-force = sc.compute_force(cloth_pos)      # [N, 3]; sums to ~0 over the cloth
-sc.cloth_faces, sc.cloth_edges           # read-only topology
+edges = enumerate_unique_edges(faces)   # [F, 3] int -> [E, 2] int
 ```
 
-Adjacency filtering (vertex ∈ face for PT; shared vertex for EE) and
-`(a,b)/(b,a)` dedup happen on the Python side between broadphase and the
-force kernels. `max_*_pairs` default to `max(1024, 64 · count)`.
+Extract unique undirected edges from triangle indices. Each output row is
+canonicalized (`edges[i, 0] < edges[i, 1]`) and deduplicated. `MeshCollider`
+uses this internally to derive its edge set; it is exported for callers who need
+the same edges on the query side (e.g. to feed `query_edge_distance`).
 
 ---
 
@@ -125,115 +173,86 @@ bvh.build(pos, faces)          # rebuild (per frame); faces.shape[0] <= max_prim
 ```
 
 - `pos [V, 3]` float, `faces [F, 3]` int — auto dtype conversion, must be CUDA.
-- To build an **edge BVH**, pass degenerate faces `[a, b, b]`; leaf id ==
-  edge id.
+  Face indices are range-checked against `V` (raises `ValueError` if out of
+  range, which would otherwise be an illegal memory access in the kernel).
+- To build an **edge BVH**, pass degenerate faces `[a, b, b]`; the leaf AABB
+  collapses to the edge AABB and leaf id == edge id.
 
 ```python
-pairs = bvh.query_candidate_pairs(query_pos, d_hat, max_pairs=None)
-# [M, 2] int (query_vertex_id, face_id); face AABBs inflated by d_hat.
+pairs = bvh.query_candidate_pairs(query_pos, radius, max_pairs=None)
+# query_pos: [N, 3] point positions.
+# -> [M, 2] int (point_idx, face_idx); face AABBs inflated by radius.
 
-pairs = bvh.query_edge_edge_pairs(query_edge_pos, d_hat, max_pairs=None)
-# query_edge_pos: [Q, 2, 3] endpoint positions.
-# [M, 2] int (query_edge_id, leaf_id); leaf AABBs inflated by d_hat.
+pairs = bvh.query_edge_edge_pairs(query_edge_pos, radius, max_pairs=None)
+# query_edge_pos: [N, 2, 3] endpoint positions.
+# -> [M, 2] int (query_edge_idx, leaf_idx); leaf AABBs inflated by radius.
 ```
 
-Both raise `RuntimeError` if more than `max_pairs` (default
-`max(1024, 64 · num_queries)`) hits are produced — catch and retry with a
+Both default `max_pairs` to `max(1024, 64 · num_queries)` and raise
+`RuntimeError` if more hits are produced than the cap — catch and retry with a
 larger cap. A BVH built over `< 2` primitives returns empty pair sets.
 
 ```python
 bvh.scene_aabb()       # [6] float32 CPU: (min_x, min_y, min_z, max_x, max_y, max_z)
-bvh.max_stack_size     # tree depth measured on the last build
+bvh.max_stack_size     # tree depth measured on the last build (>= 1)
 bvh.num_faces          # primitive count of the last build
 bvh.max_primitives     # allocation cap
 bvh.raw                # underlying pybind handle
 ```
 
-**Footgun:** `query_edge_edge_pairs` on a BVH that was built over faces (not
-`[a,b,b]` edges) happily returns pair ids that are *face* ids; nothing checks
-which flavor the BVH holds. The high-level classes manage this for you.
+**Footgun:** `query_edge_edge_pairs` on a BVH built over faces (not `[a,b,b]`
+edges) happily returns pair ids that are *face* ids; nothing checks which flavor
+the BVH holds. `MeshCollider` manages this for you.
 
 ---
 
-## Low-level force kernels
+## Low-level distance kernels (`cucollide._ext`, re-exported at top level)
 
-All take broadphase `pairs` and return a force tensor; pairs whose exact
-distance is ≥ `d_hat` contribute nothing (broadphase overshoot is harmless).
-All tensors must be float32/int32, CUDA, contiguous.
+All take broadphase `pairs` and return unsigned distances initialized to the
+sentinel `r_init`; a primitive with no pair keeps `r_init` exactly. All tensors
+must be `float32`/`int32`, CUDA, contiguous — these raw kernels do **no**
+conversion.
 
 ```python
-compute_ipc_force(garment_pos, collider_pos, collider_faces,
-                  pairs, kappa, d_hat)                    # → [N, 3]
+compute_pt_dmin(query_pos, mesh_pos, mesh_faces, pairs,
+                num_query_verts, r_init)                      # -> [N] float
 ```
-PT one-sided. `pairs [M, 2] = (garment_vertex, collider_face)`; force on the
-garment vertex only.
+Per query vertex, `atomicMin` of the exact point-triangle distance over all
+`(query_v, mesh_f)` pairs.
 
 ```python
-compute_ipc_ee_force(garment_pos, garment_edges,
-                     collider_pos, collider_edges,
-                     pairs, kappa, d_hat)                 # → [N, 3]
+compute_ee_dmin(query_pos, query_edges, mesh_pos, mesh_edges, pairs,
+                num_query_edges, r_init)                      # -> [E] float
 ```
-EE one-sided. `pairs [M, 2] = (garment_edge, collider_edge)`; force on the two
-garment-edge endpoints only.
+Per query edge, `atomicMin` of the exact edge-edge distance over all
+`(query_e, mesh_e)` pairs.
 
 ```python
-compute_ipc_pt_force_self(cloth_pos, cloth_faces, pairs, kappa, d_hat)  # → [N, 3]
-compute_ipc_ee_force_self(cloth_pos, cloth_edges, pairs, kappa, d_hat)  # → [N, 3]
+compute_pt_dmin_face_side(mesh_pos, query_pos, query_faces, pairs,
+                          num_query_faces, r_init)            # -> [F_q] float
 ```
-Two-sided: scatter to all 4 stencil vertices. **Caller must pre-filter**
-adjacency (PT: vertex ∈ face; EE: shared vertex) and dedup EE pairs to
-`a < b` — `SelfCollision` does both.
-
----
-
-## Low-level distance kernels (OGC)
-
-All return unsigned distances initialized to the sentinel `r_init`; a
-primitive with no pair keeps `r_init` exactly.
+Per query face, `atomicMin` of the exact point-triangle distance from the mesh's
+vertices to that face. Pairs come from a broadphase of the mesh verts against
+the query-face BVH.
 
 ```python
-compute_pt_dmin(garment_pos, collider_pos, collider_faces, pairs,
-                num_garment_verts, r_init)                 # → [N]
-compute_ee_dmin(garment_pos, garment_edges, collider_pos, collider_edges,
-                pairs, num_garment_edges, r_init)          # → [E_g]
-compute_pt_dmin_face_side(collider_pos, cloth_pos, cloth_faces, pairs,
-                          num_cloth_faces, r_init)         # → [F_g]
-compute_pt_dmin_self(cloth_pos, cloth_faces, pairs,
-                     num_cloth_verts, num_cloth_faces, r_init)  # → ([N], [F])
-compute_ee_dmin_self(cloth_pos, cloth_edges, pairs,
-                     num_cloth_edges, r_init)              # → [E]
-compute_pt_signed_distance(garment_pos, collider_pos, collider_faces,
-                           pairs, num_garment_verts)       # → (sd [N], normal [N,3], face_id [N])
+compute_pt_signed_distance(query_pos, mesh_pos, mesh_faces, pairs,
+                           num_query_verts)  # -> (sd [N], normal [N, 3], face_id [N])
 ```
+Per query vertex, the closest-face point-triangle signed distance (positive
+outside, negative inside) and unit outward CCW normal. Vertices with no pair get
+`(+inf, (0,0,0), -1)`.
 
----
-
-## OGC Python helpers (`cucollide.ogc`)
-
-```python
-edge_id_flat, vert_idx_flat = build_vertex_to_edge_indices(garment_edges, N)
-face_id_flat, vert_idx_flat = build_vertex_to_face_indices(garment_faces, N)
-dEmin = aggregate_edge_to_vertex_min(edge_values, vert_idx_flat, edge_id_flat,
-                                     num_vertices, sentinel)
-
-bound = compute_ogc_bound(dmin_v, dmin_eg, edge_vert_idx_flat, edge_id_flat,
-                          gamma_p, r_search,
-                          dmin_t=None, face_vert_idx_flat=None, face_id_flat=None)
-# b[v] = gamma_p * min(dmin_v[v], min over incident edges, min over incident faces)
-
-X_next = truncate_displacement(X_curr, X_next, bound, dyn_mask=None)
-X_out  = project_out_of_collider(X, signed_dist, normal, gamma_offset, dyn_mask=None)
-```
-
-Typical per-step loop with a guarantee (γ_p < 0.5):
+### Usage
 
 ```python
-dmin_v, dmin_eg, dmin_t = collider.query_dmin(X, edges, faces, r_search=r)
-b = compute_ogc_bound(dmin_v, dmin_eg, ev, ei, gamma_p=0.4, r_search=r,
-                      dmin_t=dmin_t, face_vert_idx_flat=fv, face_id_flat=fi)
-X_next = truncate_displacement(X, X_next_predicted, b, dyn_mask)
-sd, n, _ = collider.query_signed_distance(X_next, r_search=r)
-X_next = project_out_of_collider(X_next, sd, n, gamma_offset, dyn_mask)
+from cucollide import BVH, compute_pt_dmin
+
+bvh = BVH(max_primitives=faces.shape[0])
+bvh.build(mesh_pos, faces)                     # float32 / int32 cuda
+pairs = bvh.query_candidate_pairs(query_pos, radius=0.05)
+dmin  = compute_pt_dmin(query_pos, mesh_pos, faces, pairs,
+                        num_query_verts=query_pos.shape[0], r_init=0.05)
 ```
 
 ---
@@ -241,14 +260,14 @@ X_next = project_out_of_collider(X_next, sd, n, gamma_offset, dyn_mask)
 ## Concurrency
 
 - Kernels are launched on the **legacy default CUDA stream**, not torch's
-  current stream. Under plain eager PyTorch (which also uses the default
-  stream) this is fine; if you wrap calls in `torch.cuda.Stream()` /
-  CUDA graphs, insert explicit synchronization around cucollide calls.
-- A `BVH` (and therefore `MeshCollider` / `SelfCollision`) instance is **not
-  thread-safe**: `build` and queries share device buffers. Use one instance
-  per thread, or lock.
-- Broadphase queries do one device-to-host copy of the pair count → an
-  implicit sync point per query.
+  current stream. Under plain eager PyTorch (which also uses the default stream)
+  this is fine; if you wrap calls in `torch.cuda.Stream()` / CUDA graphs, insert
+  explicit synchronization around cucollide calls.
+- A `BVH` (and therefore `MeshCollider`) instance is **not thread-safe**:
+  `build` and queries share device buffers. Use one instance per thread, or
+  lock.
+- Broadphase queries do one device-to-host copy of the pair count → an implicit
+  sync point per query.
 
 ## Error handling
 
@@ -256,7 +275,7 @@ X_next = project_out_of_collider(X_next, sd, n, gamma_offset, dyn_mask)
   `RuntimeError` (`TORCH_CHECK`).
 - Pair-buffer overflow raises `RuntimeError` with the produced count in the
   message.
-- Genuine CUDA errors inside kernels (e.g. illegal memory access from
-  out-of-range face indices) currently **abort the process** via the
-  `CUDA_CHECK` macro — validate untrusted mesh indices before passing them in
-  (see [mesh_format.md](mesh_format.md)).
+- Out-of-range face/edge indices are caught by the Python layer and raised as
+  `ValueError`. If you call the raw `_ext` kernels directly with bad indices, a
+  CUDA `illegal memory access` inside the kernel **aborts the process** — validate
+  untrusted mesh indices first (see [mesh_format.md](mesh_format.md)).

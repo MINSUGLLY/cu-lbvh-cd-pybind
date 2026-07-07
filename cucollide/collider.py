@@ -1,22 +1,29 @@
-"""High-level collider abstraction.
+"""High-level triangle-mesh collider for collision-detection queries.
 
-A ``MeshCollider`` owns a triangle mesh in rest pose, plus per-frame pose state,
-plus a BVH built over the *current* face positions. It exposes ``compute_force``
-which returns IPC-barrier per-vertex penalty force on garment vertices.
+A :class:`MeshCollider` owns a triangle mesh (rest pose + per-frame pose state)
+and a BVH built over the *current* face positions. It answers narrow-phase
+queries against that mesh:
 
-Sphere colliders are constructed via :func:`make_sphere_collider` which builds an
-icosphere mesh — they go through the same BVH/IPC pipeline as arbitrary meshes
-(no analytical fast path).
+  * :meth:`query_distance`        — unsigned point→mesh distance (point-triangle)
+  * :meth:`query_signed_distance` — signed distance + outward normal (SDF-like)
+  * :meth:`query_edge_distance`   — unsigned edge→mesh-edge distance (edge-edge)
+  * :meth:`query_face_distance`   — unsigned distance from this mesh's vertices to
+                                    another mesh's faces (face-side point-triangle)
+  * :meth:`query_candidate_pairs` — raw broadphase (vertex, face) candidate pairs
+
+Together the point-triangle, edge-edge, and face-side queries cover all contact
+primitives needed for robust mesh-vs-mesh proximity. Detection only — the module
+computes distances, not forces.
+
+The collider takes a triangle mesh as plain tensors (``verts`` ``[V, 3]`` /
+``faces`` ``[F, 3]``); loading meshes from files is the caller's concern.
 """
 
 from __future__ import annotations
 
-import os
 import torch
 
 from .bvh import BVH
-from ._ext import compute_ipc_force as _compute_ipc_force
-from ._ext import compute_ipc_ee_force as _compute_ipc_ee_force
 from ._ext import compute_pt_dmin as _compute_pt_dmin
 from ._ext import compute_ee_dmin as _compute_ee_dmin
 from ._ext import compute_pt_dmin_face_side as _compute_pt_dmin_face_side
@@ -29,9 +36,9 @@ def _validate_indices(idx: torch.Tensor, num_verts: int, name: str) -> None:
     Out-of-range face/edge indices dereference out-of-bounds device memory in
     the kernels — an illegal memory access that poisons the whole CUDA context
     (the process must restart), or, worse, a silent out-of-bounds read that
-    produces garbage forces. Catching it here (one cheap reduction) turns that
-    into a clear Python ``ValueError``. Common triggers: 1-based OBJ indices,
-    ``-1`` padding from quad triangulation, or a mismatched vertex buffer.
+    produces garbage. Catching it here (one cheap reduction) turns that into a
+    clear Python ``ValueError``. Common triggers: 1-based OBJ indices, ``-1``
+    padding from quad triangulation, or a mismatched vertex buffer.
     """
     if idx.numel() == 0:
         return
@@ -65,57 +72,61 @@ def enumerate_unique_edges(faces: torch.Tensor) -> torch.Tensor:
 
 
 class MeshCollider:
-    """Triangle-mesh collider with BVH-accelerated IPC force.
+    """Triangle-mesh collider with BVH-accelerated collision-detection queries.
 
-    Pose is updated per frame via :meth:`set_pose`; either ``transform`` (rigid
-    4x4) or ``verts`` (override current vertex positions) is accepted.
+    Args:
+        verts: ``[V, 3]`` rest-pose vertex positions.
+        faces: ``[F, 3]`` triangle indices (``F >= 2``, a BVH requirement).
+        device: target CUDA device.
+
+    Pose is updated per frame via :meth:`set_pose` (rigid ``transform`` or an
+    explicit ``verts`` override) or :meth:`translate`. The BVH over faces (and,
+    lazily, over edges) is rebuilt on first query after a pose change.
     """
 
     def __init__(
         self,
-        rest_verts: torch.Tensor,
+        verts: torch.Tensor,
         faces: torch.Tensor,
-        kappa: float,
-        d_hat: float,
         device: str = "cuda",
     ):
-        if rest_verts.dim() != 2 or rest_verts.shape[1] != 3:
-            raise ValueError(f"rest_verts must be [V, 3], got {tuple(rest_verts.shape)}")
+        if verts.dim() != 2 or verts.shape[1] != 3:
+            raise ValueError(f"verts must be [V, 3], got {tuple(verts.shape)}")
         if faces.dim() != 2 or faces.shape[1] != 3:
             raise ValueError(f"faces must be [F, 3], got {tuple(faces.shape)}")
         if faces.shape[0] < 2:
-            raise ValueError("collider must have at least 2 faces (BVH requirement)")
+            raise ValueError("mesh must have at least 2 faces (BVH requirement)")
 
         self._device = torch.device(device)
-        self._rest_verts = rest_verts.to(self._device).to(torch.float32).contiguous()
+        self._rest_verts = verts.to(self._device).to(torch.float32).contiguous()
         self._faces = faces.to(self._device).to(torch.int32).contiguous()
         _validate_indices(self._faces, self._rest_verts.shape[0], "faces")
         self._cur_verts = self._rest_verts.clone()
-
-        self.kappa = float(kappa)
-        self.d_hat = float(d_hat)
 
         # Face BVH (for point-triangle queries).
         self._bvh = BVH(max_primitives=int(self._faces.shape[0]))
         self._dirty = True
         self._edge_dirty = True
 
-        # Edge BVH (for edge-edge queries). Each collider edge is encoded as a
+        # Edge BVH (for edge-edge queries). Each mesh edge is encoded as a
         # degenerate "triangle" [a, b, b] so the existing face BVH builder
         # produces an edge AABB at every leaf; the leaf id == edge id.
-        self._collider_edges = enumerate_unique_edges(self._faces)  # [E, 2] int32
-        E = int(self._collider_edges.shape[0])
+        self._mesh_edges = enumerate_unique_edges(self._faces)  # [E, 2] int32
+        E = int(self._mesh_edges.shape[0])
         if E >= 2:
             self._edge_fake_faces = torch.stack(
-                [self._collider_edges[:, 0],
-                 self._collider_edges[:, 1],
-                 self._collider_edges[:, 1]],
+                [self._mesh_edges[:, 0],
+                 self._mesh_edges[:, 1],
+                 self._mesh_edges[:, 1]],
                 dim=1,
             ).contiguous().to(torch.int32)
             self._edge_bvh = BVH(max_primitives=E)
         else:
             self._edge_fake_faces = None
             self._edge_bvh = None
+
+        # Transient BVH over a query mesh's faces, (re)built per face-side call.
+        self._query_face_bvh: BVH | None = None
 
     # ------------------------------------------------------------------ pose
 
@@ -124,6 +135,8 @@ class MeshCollider:
         transform: torch.Tensor | None = None,
         verts: torch.Tensor | None = None,
     ) -> None:
+        """Update the current pose: either a rigid ``transform`` (4x4, absolute
+        relative to rest) or an explicit ``verts`` override ``[V, 3]``."""
         if (transform is None) == (verts is None):
             raise ValueError("provide exactly one of transform or verts")
         if verts is not None:
@@ -150,7 +163,7 @@ class MeshCollider:
         self._dirty = True
         self._edge_dirty = True
 
-    # ------------------------------------------------------------------ force
+    # ------------------------------------------------------------------ bvh (lazy)
 
     def _ensure_bvh(self) -> None:
         if self._dirty:
@@ -162,171 +175,159 @@ class MeshCollider:
             self._edge_bvh.build(self._cur_verts, self._edge_fake_faces)
             self._edge_dirty = False
 
-    def compute_force(
+    # ------------------------------------------------------------------ broadphase
+
+    def query_candidate_pairs(
         self,
-        garment_pos: torch.Tensor,
-        garment_edges: torch.Tensor | None = None,
+        points: torch.Tensor,
+        radius: float,
+        max_pairs: int | None = None,
     ) -> torch.Tensor:
-        """Returns IPC penalty force ``[N, 3]`` (float32 cuda) on the garment.
-
-        Always includes the point-triangle (PT) stencil. When ``garment_edges``
-        is provided, also accumulates the edge-edge (EE) stencil. Force points
-        away from the collider in the barrier zone (``d² < d_hat²``).
-
-        Args:
-            garment_pos: ``[N, 3]`` cloth vertex positions.
-            garment_edges: optional ``[E_g, 2]`` int tensor — cloth edge indices.
-                Skip to disable EE entirely.
-        """
+        """Raw broadphase: ``[M, 2]`` int32 ``(point_idx, face_idx)`` candidate
+        pairs whose face AABB (inflated by ``radius``) overlaps the query point."""
         self._ensure_bvh()
-        gp = garment_pos.to(self._device).to(torch.float32).contiguous()
+        pts = points.to(self._device).to(torch.float32).contiguous()
+        return self._bvh.query_candidate_pairs(pts, float(radius), max_pairs)
 
-        # PT
-        pt_pairs = self._bvh.query_candidate_pairs(gp, d_hat=self.d_hat)
-        force = _compute_ipc_force(
-            gp, self._cur_verts, self._faces, pt_pairs,
-            float(self.kappa), float(self.d_hat),
-        )
+    # ------------------------------------------------------------------ distances
 
-        # EE
-        if garment_edges is not None and self._edge_bvh is not None:
-            self._ensure_edge_bvh()
-            ge = garment_edges.to(self._device).to(torch.int32).contiguous()
-            _validate_indices(ge, gp.shape[0], "garment_edges")
-            # Resolve garment edge endpoints to positions: [E_g, 2, 3]
-            query_edge_pos = gp[ge.long()].contiguous()
-            ee_pairs = self._edge_bvh.query_edge_edge_pairs(query_edge_pos, d_hat=self.d_hat)
-            force_ee = _compute_ipc_ee_force(
-                gp, ge, self._cur_verts, self._collider_edges.to(torch.int32),
-                ee_pairs, float(self.kappa), float(self.d_hat),
-            )
-            force = force + force_ee
-
-        return force
-
-    def collider_edges(self) -> torch.Tensor:
-        """Read-only view of the deduplicated collider edges ``[E, 2]`` (int32 cuda)."""
-        return self._collider_edges
-
-    # ──────────────────────────────────────────────────────── OGC trust region
-    def query_dmin(
+    def query_distance(
         self,
-        garment_pos: torch.Tensor,
-        garment_edges: torch.Tensor | None = None,
-        garment_faces: torch.Tensor | None = None,
+        points: torch.Tensor,
         r_search: float = 0.05,
         max_pairs: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Per-cloth-primitive minimum distance to the collider, capped at ``r_search``.
+    ) -> torch.Tensor:
+        """Unsigned point→mesh distance.
 
-        Returns ``(dmin_v, dmin_eg, dmin_t)`` where:
-          * ``dmin_v`` ``[N_g]``  — closest distance from each cloth vertex to any
-            collider face (PT). Vertices with no candidate within ``r_search`` get
-            ``r_search`` as a sentinel.
-          * ``dmin_eg`` ``[E_g]`` — closest distance from each cloth edge to any
-            collider edge (EE). ``None`` if ``garment_edges`` is not provided.
-          * ``dmin_t`` ``[F_g]``  — closest distance from each cloth face to any
-            collider VERTEX (PT, swapped). ``None`` if ``garment_faces`` is not
-            provided. Critical for catching cases where a cloth face slides over
-            a sharp collider vertex without any cloth vertex coming close.
+        For each query point, returns the minimum point-triangle distance to any
+        mesh face within ``r_search``. Points with no face within ``r_search``
+        get ``r_search`` as a sentinel.
 
-        All three are unsigned. The full OGC bound at cloth vertex ``v`` is
-        ``b[v] = gamma_p * min(dmin_v[v], dEmin[v], dTmin[v])`` where ``dEmin`` is
-        aggregated over edges incident to v and ``dTmin`` over faces incident to v.
+        Returns ``dmin`` ``[N]`` float32 cuda.
         """
         self._ensure_bvh()
-        gp = garment_pos.to(self._device).to(torch.float32).contiguous()
-        N_g = int(gp.shape[0])
-
-        # OGC's r_search is typically 5-50× the IPC d_hat, so pair counts grow
-        # accordingly. Allow caller override; otherwise size aggressively.
-        pt_max = max_pairs if max_pairs is not None else max(16384, 512 * N_g)
-
-        # PT (cloth_v vs collider_f)
-        pt_pairs = self._bvh.query_candidate_pairs(gp, d_hat=r_search,
-                                                   max_pairs=pt_max)
-        dmin_v = _compute_pt_dmin(
-            gp, self._cur_verts, self._faces, pt_pairs,
-            num_garment_verts=N_g, r_init=float(r_search),
+        pts = points.to(self._device).to(torch.float32).contiguous()
+        N = int(pts.shape[0])
+        if N == 0:
+            return torch.empty((0,), dtype=torch.float32, device=self._device)
+        pt_max = max_pairs if max_pairs is not None else max(16384, 512 * N)
+        pt_pairs = self._bvh.query_candidate_pairs(pts, float(r_search), pt_max)
+        return _compute_pt_dmin(
+            pts, self._cur_verts, self._faces, pt_pairs, N, float(r_search),
         )
 
-        # EE (cloth_e vs collider_e) — optional
-        dmin_eg = None
-        if garment_edges is not None and self._edge_bvh is not None:
-            self._ensure_edge_bvh()
-            ge = garment_edges.to(self._device).to(torch.int32).contiguous()
-            _validate_indices(ge, N_g, "garment_edges")
-            E_g = int(ge.shape[0])
-            ee_max = max_pairs if max_pairs is not None else max(16384, 512 * E_g)
-            query_edge_pos = gp[ge.long()].contiguous()
-            ee_pairs = self._edge_bvh.query_edge_edge_pairs(
-                query_edge_pos, d_hat=r_search, max_pairs=ee_max)
-            dmin_eg = _compute_ee_dmin(
-                gp, ge, self._cur_verts, self._collider_edges.to(torch.int32),
-                ee_pairs, num_garment_edges=E_g, r_init=float(r_search),
-            )
+    def query_edge_distance(
+        self,
+        edge_points: torch.Tensor,
+        edges: torch.Tensor,
+        r_search: float = 0.05,
+        max_pairs: int | None = None,
+    ) -> torch.Tensor:
+        """Unsigned edge→mesh-edge distance.
 
-        # PT face-side (collider_v vs cloth_f) — optional, requires cloth-face BVH
-        dmin_t = None
-        if garment_faces is not None:
-            gf = garment_faces.to(self._device).to(torch.int32).contiguous()
-            _validate_indices(gf, N_g, "garment_faces")
-            F_g = int(gf.shape[0])
-            # Build / rebuild a transient cloth-face BVH (rebuilt each call since
-            # cloth deforms every frame).
-            if (not hasattr(self, "_cloth_face_bvh")
-                    or self._cloth_face_bvh is None
-                    or self._cloth_face_bvh.max_primitives < F_g):
-                self._cloth_face_bvh = BVH(max_primitives=F_g)
-            self._cloth_face_bvh.build(gp, gf)
-            n_collider_v = int(self._cur_verts.shape[0])
-            face_max = max_pairs if max_pairs is not None else max(16384, 512 * n_collider_v)
-            face_pairs = self._cloth_face_bvh.query_candidate_pairs(
-                self._cur_verts, d_hat=r_search, max_pairs=face_max)
-            dmin_t = _compute_pt_dmin_face_side(
-                self._cur_verts, gp, gf, face_pairs,
-                num_cloth_faces=F_g, r_init=float(r_search),
-            )
+        For each query edge, returns the minimum edge-edge distance to any of the
+        mesh's edges within ``r_search`` (sentinel ``r_search`` if none).
 
-        return dmin_v, dmin_eg, dmin_t
+        Args:
+            edge_points: ``[P, 3]`` positions the ``edges`` index into.
+            edges: ``[E, 2]`` int indices into ``edge_points``.
 
-    # ─────────────────────────────── Closest-point + signed distance (Mode B+)
+        Returns ``dmin`` ``[E]`` float32 cuda. Raises ``ValueError`` if the mesh
+        has fewer than 2 edges (no edge BVH to query).
+        """
+        if self._edge_bvh is None:
+            raise ValueError("mesh has fewer than 2 edges; edge-edge query unavailable")
+        self._ensure_edge_bvh()
+        ep = edge_points.to(self._device).to(torch.float32).contiguous()
+        ed = edges.to(self._device).to(torch.int32).contiguous()
+        _validate_indices(ed, ep.shape[0], "edges")
+        E_q = int(ed.shape[0])
+        if E_q == 0:
+            return torch.empty((0,), dtype=torch.float32, device=self._device)
+        ee_max = max_pairs if max_pairs is not None else max(16384, 512 * E_q)
+        query_edge_pos = ep[ed.long()].contiguous()  # [E, 2, 3]
+        ee_pairs = self._edge_bvh.query_edge_edge_pairs(query_edge_pos, float(r_search), ee_max)
+        return _compute_ee_dmin(
+            ep, ed, self._cur_verts, self._mesh_edges.to(torch.int32),
+            ee_pairs, E_q, float(r_search),
+        )
+
+    def query_face_distance(
+        self,
+        query_verts: torch.Tensor,
+        query_faces: torch.Tensor,
+        r_search: float = 0.05,
+        max_pairs: int | None = None,
+    ) -> torch.Tensor:
+        """Face-side unsigned distance: per query-mesh face, the minimum
+        point-triangle distance from *this* mesh's vertices to that face.
+
+        This complements :meth:`query_distance` (query points vs mesh faces): it
+        catches the case where one of *this* mesh's sharp vertices slides over a
+        query face without any query vertex coming close. A transient BVH over
+        ``query_faces`` is rebuilt each call (the query mesh may deform).
+
+        Returns ``dmin_t`` ``[F_q]`` float32 cuda (sentinel ``r_search`` if none).
+        """
+        self._ensure_bvh()
+        qv = query_verts.to(self._device).to(torch.float32).contiguous()
+        qf = query_faces.to(self._device).to(torch.int32).contiguous()
+        _validate_indices(qf, qv.shape[0], "query_faces")
+        F_q = int(qf.shape[0])
+        if F_q == 0:
+            return torch.empty((0,), dtype=torch.float32, device=self._device)
+        if F_q < 2:
+            raise ValueError("query_faces must have at least 2 faces (BVH requirement)")
+        if self._query_face_bvh is None or self._query_face_bvh.max_primitives < F_q:
+            self._query_face_bvh = BVH(max_primitives=F_q)
+        self._query_face_bvh.build(qv, qf)
+        n_mesh_v = int(self._cur_verts.shape[0])
+        face_max = max_pairs if max_pairs is not None else max(16384, 512 * n_mesh_v)
+        face_pairs = self._query_face_bvh.query_candidate_pairs(
+            self._cur_verts, float(r_search), face_max)
+        return _compute_pt_dmin_face_side(
+            self._cur_verts, qv, qf, face_pairs, F_q, float(r_search),
+        )
+
     def query_signed_distance(
         self,
-        garment_pos: torch.Tensor,
+        points: torch.Tensor,
         r_search: float = 0.05,
         max_pairs: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Per-cloth-vertex closest-face PT signed distance + outward normal.
+        """Per query point, closest-face point-triangle signed distance + normal.
 
-        For each cloth vertex within ``r_search`` of any collider face, returns
-        the signed distance to the closest face's plane (positive when on the
-        outward side of the CCW-oriented face) and the unit outward normal.
-        Vertices with no candidate within ``r_search`` get ``(+inf, (0,0,0))``.
+        For each query point within ``r_search`` of any mesh face, returns the
+        signed distance to the closest face's plane (positive on the outward side
+        of the CCW-oriented face, negative inside) and the unit outward normal.
+        Points with no face within ``r_search`` get ``(+inf, (0,0,0), -1)``.
 
-        Used by the OGC penetration-recovery step: any cloth vertex with
-        ``signed_dist < gamma_offset`` is pushed outward to ``closest_pt +
-        gamma_offset * normal`` so that hard non-penetration is restored when
-        a kinematic collider has overrun the cloth.
+        Signed distance requires a consistently CCW-wound, outward-oriented mesh.
 
         Returns:
-            signed_dist: ``[N_g]`` float32 cuda.
-            normal:      ``[N_g, 3]`` float32 cuda — unit outward CCW normal.
-            face_id:     ``[N_g]`` int32 cuda — winning face id, ``-1`` if none.
+            signed_dist: ``[N]`` float32 cuda.
+            normal:      ``[N, 3]`` float32 cuda — unit outward CCW normal.
+            face_id:     ``[N]`` int32 cuda — winning face id, ``-1`` if none.
         """
         self._ensure_bvh()
-        gp = garment_pos.to(self._device).to(torch.float32).contiguous()
-        N_g = int(gp.shape[0])
-
-        pt_max = max_pairs if max_pairs is not None else max(16384, 512 * N_g)
-        pt_pairs = self._bvh.query_candidate_pairs(gp, d_hat=r_search,
-                                                   max_pairs=pt_max)
-        sd, n, fid = _compute_pt_signed_distance(
-            gp, self._cur_verts, self._faces, pt_pairs,
-            num_garment_verts=N_g)
-        return sd, n, fid
+        pts = points.to(self._device).to(torch.float32).contiguous()
+        N = int(pts.shape[0])
+        if N == 0:
+            return (
+                torch.empty((0,), dtype=torch.float32, device=self._device),
+                torch.empty((0, 3), dtype=torch.float32, device=self._device),
+                torch.empty((0,), dtype=torch.int32, device=self._device),
+            )
+        pt_max = max_pairs if max_pairs is not None else max(16384, 512 * N)
+        pt_pairs = self._bvh.query_candidate_pairs(pts, float(r_search), pt_max)
+        return _compute_pt_signed_distance(
+            pts, self._cur_verts, self._faces, pt_pairs, N)
 
     # ------------------------------------------------------------------ I/O
+
+    def mesh_edges(self) -> torch.Tensor:
+        """Read-only view of the deduplicated mesh edges ``[E, 2]`` (int32 cuda)."""
+        return self._mesh_edges
 
     @property
     def verts(self) -> torch.Tensor:
@@ -335,49 +336,3 @@ class MeshCollider:
     @property
     def faces(self) -> torch.Tensor:
         return self._faces
-
-    def export_obj(self, path: str) -> None:
-        """Dump current pose to a Wavefront OBJ file."""
-        v = self._cur_verts.detach().cpu().numpy()
-        f = self._faces.detach().cpu().numpy()
-        with open(path, "w") as fh:
-            for vv in v:
-                fh.write(f"v {vv[0]:.6f} {vv[1]:.6f} {vv[2]:.6f}\n")
-            for face in f:
-                fh.write(f"f {face[0]+1} {face[1]+1} {face[2]+1}\n")
-
-
-# ---------------------------------------------------------------------- factories
-
-
-def make_sphere_collider(
-    radius: float,
-    kappa: float,
-    d_hat: float,
-    subdivisions: int = 4,
-    device: str = "cuda",
-) -> MeshCollider:
-    """Build a sphere collider as an icosphere mesh routed through the BVH+IPC path."""
-    import trimesh
-
-    sphere = trimesh.creation.icosphere(subdivisions=int(subdivisions), radius=float(radius))
-    v = torch.tensor(sphere.vertices, dtype=torch.float32)
-    f = torch.tensor(sphere.faces, dtype=torch.int32)
-    return MeshCollider(v, f, kappa=kappa, d_hat=d_hat, device=device)
-
-
-def make_collider_from_obj(
-    obj_path: str,
-    kappa: float,
-    d_hat: float,
-    device: str = "cuda",
-) -> MeshCollider:
-    """Load a triangle-mesh collider from an OBJ file."""
-    import trimesh
-
-    mesh = trimesh.load(obj_path, process=False, force="mesh")
-    if not isinstance(mesh, trimesh.Trimesh):
-        raise ValueError(f"{obj_path} did not load as a Trimesh (got {type(mesh).__name__})")
-    v = torch.tensor(mesh.vertices, dtype=torch.float32)
-    f = torch.tensor(mesh.faces, dtype=torch.int32)
-    return MeshCollider(v, f, kappa=kappa, d_hat=d_hat, device=device)

@@ -48,19 +48,19 @@ class BVH:
     def query_candidate_pairs(
         self,
         query_pos: torch.Tensor,
-        d_hat: float,
+        radius: float,
         max_pairs: int = None,
     ) -> torch.Tensor:
-        """Per-vertex broadphase against the built BVH.
+        """Per-point broadphase against the built BVH.
 
         Args:
-            query_pos: [N, 3] float32 cuda — vertex positions to query.
-            d_hat: activation distance; a face AABB is inflated by this amount
+            query_pos: [N, 3] float32 cuda — point positions to query.
+            radius: search distance; a face AABB is inflated by this amount
                 for the overlap test.
             max_pairs: pre-allocated output capacity. Defaults to ``max(1024, 64*N)``.
 
         Returns:
-            [M, 2] int32 cuda tensor of ``(vertex_idx, face_idx)`` candidate pairs.
+            [M, 2] int32 cuda tensor of ``(point_idx, face_idx)`` candidate pairs.
             M may be 0 if no overlaps. Raises if the kernel emits more than ``max_pairs``.
         """
         if query_pos.dtype != torch.float32:
@@ -71,13 +71,13 @@ class BVH:
         if max_pairs is None:
             max_pairs = max(1024, 64 * N)
         return self._handle.query_candidate_pairs(
-            query_pos.contiguous(), float(d_hat), int(max_pairs)
+            query_pos.contiguous(), float(radius), int(max_pairs)
         )
 
     def query_edge_edge_pairs(
         self,
         query_edge_pos: torch.Tensor,
-        d_hat: float,
+        radius: float,
         max_pairs: int = None,
     ) -> torch.Tensor:
         """Per-edge broadphase against the built BVH (which must be over edges).
@@ -85,7 +85,7 @@ class BVH:
         Args:
             query_edge_pos: [N, 2, 3] float32 cuda — endpoint positions for each
                 of the N query edges.
-            d_hat: activation distance; the BVH leaf AABBs are inflated by this
+            radius: search distance; the BVH leaf AABBs are inflated by this
                 amount before the AABB-vs-AABB overlap test.
             max_pairs: pre-allocated output capacity. Defaults to ``max(1024, 64*N)``.
 
@@ -100,7 +100,7 @@ class BVH:
         if max_pairs is None:
             max_pairs = max(1024, 64 * N)
         return self._handle.query_edge_edge_pairs(
-            query_edge_pos.contiguous(), float(d_hat), int(max_pairs)
+            query_edge_pos.contiguous(), float(radius), int(max_pairs)
         )
 
     @property

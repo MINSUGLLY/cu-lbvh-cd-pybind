@@ -13,7 +13,7 @@ __global__ void k_QueryCandidatePairs(
     const BVHNode64* __restrict__ nodes,
     const uint32_t* __restrict__ sorted_objIDs,
     int num_faces,
-    float d_hat,
+    float radius,
     int* __restrict__ out_pairs,                  // [max_pairs * 2]
     int* __restrict__ out_count,                  // scalar atomic
     int max_pairs)
@@ -38,9 +38,9 @@ __global__ void k_QueryCandidatePairs(
             uint32_t child_idx = (side == 0) ? node.leftIdx : node.rightIdx;
             const AABBf& child_aabb = node.bounds[side];
 
-            bool overlap = (vx >= child_aabb.min_x - d_hat) && (vx <= child_aabb.max_x + d_hat)
-                        && (vy >= child_aabb.min_y - d_hat) && (vy <= child_aabb.max_y + d_hat)
-                        && (vz >= child_aabb.min_z - d_hat) && (vz <= child_aabb.max_z + d_hat);
+            bool overlap = (vx >= child_aabb.min_x - radius) && (vx <= child_aabb.max_x + radius)
+                        && (vy >= child_aabb.min_y - radius) && (vy <= child_aabb.max_y + radius)
+                        && (vz >= child_aabb.min_z - radius) && (vz <= child_aabb.max_z + radius);
             if (!overlap) continue;
 
             bool is_leaf = (child_idx & 0x80000000u) != 0;
@@ -50,7 +50,7 @@ __global__ void k_QueryCandidatePairs(
                 uint32_t face_id = sorted_objIDs[actual_idx];
                 int slot = atomicAdd(out_count, 1);
                 // slot >= 0 guards against the signed counter wrapping past
-                // INT_MAX (reachable with a mis-scaled d_hat that overlaps
+                // INT_MAX (reachable with a mis-scaled radius that overlaps
                 // everything): a negative wrapped slot would otherwise pass the
                 // < max_pairs test and write out of bounds.
                 if (slot >= 0 && slot < max_pairs) {
@@ -74,8 +74,8 @@ __global__ void k_QueryEdgeEdgePairs(
     const Scalar* __restrict__ query_edge_pos,    // [N, 2, 3] = (a, b)
     const BVHNode64* __restrict__ nodes,
     const uint32_t* __restrict__ sorted_objIDs,
-    int num_collider_edges,
-    float d_hat,
+    int num_mesh_edges,
+    float radius,
     int* __restrict__ out_pairs,                  // [max_pairs * 2]
     int* __restrict__ out_count,
     int max_pairs)
@@ -104,10 +104,10 @@ __global__ void k_QueryEdgeEdgePairs(
             uint32_t child_idx = (side == 0) ? node.leftIdx : node.rightIdx;
             const AABBf& cb = node.bounds[side];
 
-            // AABB-vs-AABB overlap with ``d_hat`` margin on the child side.
-            bool no_overlap = (qmax_x < cb.min_x - d_hat) || (qmin_x > cb.max_x + d_hat)
-                           || (qmax_y < cb.min_y - d_hat) || (qmin_y > cb.max_y + d_hat)
-                           || (qmax_z < cb.min_z - d_hat) || (qmin_z > cb.max_z + d_hat);
+            // AABB-vs-AABB overlap with ``radius`` margin on the child side.
+            bool no_overlap = (qmax_x < cb.min_x - radius) || (qmin_x > cb.max_x + radius)
+                           || (qmax_y < cb.min_y - radius) || (qmin_y > cb.max_y + radius)
+                           || (qmax_z < cb.min_z - radius) || (qmin_z > cb.max_z + radius);
             if (no_overlap) continue;
 
             bool is_leaf = (child_idx & 0x80000000u) != 0;
@@ -117,7 +117,7 @@ __global__ void k_QueryEdgeEdgePairs(
                 uint32_t edge_id = sorted_objIDs[actual_idx];
                 int slot = atomicAdd(out_count, 1);
                 // slot >= 0 guards against the signed counter wrapping past
-                // INT_MAX (reachable with a mis-scaled d_hat that overlaps
+                // INT_MAX (reachable with a mis-scaled radius that overlaps
                 // everything): a negative wrapped slot would otherwise pass the
                 // < max_pairs test and write out of bounds.
                 if (slot >= 0 && slot < max_pairs) {
@@ -136,14 +136,14 @@ __global__ void k_QueryEdgeEdgePairs(
 torch::Tensor query_candidate_pairs(
     const BVH& bvh,
     torch::Tensor query_pos,
-    float d_hat,
+    float radius,
     int max_pairs)
 {
     TORCH_CHECK(query_pos.is_cuda(), "query_pos must be CUDA");
     TORCH_CHECK(query_pos.scalar_type() == torch::kFloat32, "query_pos must be float32");
     TORCH_CHECK(query_pos.is_contiguous(), "query_pos must be contiguous");
     TORCH_CHECK(query_pos.dim() == 2 && query_pos.size(1) == 3, "query_pos must be [N, 3]");
-    TORCH_CHECK(d_hat >= 0.0f, "d_hat must be >= 0");
+    TORCH_CHECK(radius >= 0.0f, "radius must be >= 0");
     TORCH_CHECK(max_pairs > 0, "max_pairs must be > 0");
 
     int N = static_cast<int>(query_pos.size(0));
@@ -167,7 +167,7 @@ torch::Tensor query_candidate_pairs(
         bvh.getNodes(),
         bvh.getObjIDs(),
         num_faces,
-        d_hat,
+        radius,
         pairs.data_ptr<int>(),
         count.data_ptr<int>(),
         max_pairs);
@@ -180,7 +180,7 @@ torch::Tensor query_candidate_pairs(
                 "Candidate pair buffer overflow: produced ", host_count,
                 " pairs, max_pairs=", max_pairs, ". Increase max_pairs "
                 "(a negative count means the pair counter overflowed INT_MAX; "
-                "check that d_hat is in the mesh's world units).");
+                "check that radius is in the mesh's world units).");
 
     return pairs.narrow(0, 0, host_count);
 }
@@ -188,7 +188,7 @@ torch::Tensor query_candidate_pairs(
 torch::Tensor query_edge_edge_pairs(
     const BVH& bvh,
     torch::Tensor query_edge_pos,          // [N, 2, 3]
-    float d_hat,
+    float radius,
     int max_pairs)
 {
     TORCH_CHECK(query_edge_pos.is_cuda(), "query_edge_pos must be CUDA");
@@ -196,17 +196,17 @@ torch::Tensor query_edge_edge_pairs(
     TORCH_CHECK(query_edge_pos.is_contiguous(), "query_edge_pos must be contiguous");
     TORCH_CHECK(query_edge_pos.dim() == 3 && query_edge_pos.size(1) == 2 && query_edge_pos.size(2) == 3,
                 "query_edge_pos must be [N, 2, 3]");
-    TORCH_CHECK(d_hat >= 0.0f, "d_hat must be >= 0");
+    TORCH_CHECK(radius >= 0.0f, "radius must be >= 0");
     TORCH_CHECK(max_pairs > 0, "max_pairs must be > 0");
 
     int N = static_cast<int>(query_edge_pos.size(0));
-    int num_edges_collider = bvh.getNumFaces();  // BVH primitive count = collider edges
+    int num_mesh_edges = bvh.getNumFaces();  // BVH primitive count = mesh edges
 
     auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(query_edge_pos.device());
     auto pairs = torch::empty({max_pairs, 2}, i32_opts);
     auto count = torch::zeros({1}, i32_opts);
 
-    if (N == 0 || num_edges_collider < 2) {
+    if (N == 0 || num_mesh_edges < 2) {
         return pairs.narrow(0, 0, 0);
     }
 
@@ -217,8 +217,8 @@ torch::Tensor query_edge_edge_pairs(
         query_edge_pos.data_ptr<Scalar>(),
         bvh.getNodes(),
         bvh.getObjIDs(),
-        num_edges_collider,
-        d_hat,
+        num_mesh_edges,
+        radius,
         pairs.data_ptr<int>(),
         count.data_ptr<int>(),
         max_pairs);

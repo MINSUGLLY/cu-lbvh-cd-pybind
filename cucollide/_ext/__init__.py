@@ -19,15 +19,9 @@ import os
 
 __all__ = [
     "BVH",
-    "compute_ipc_force",
-    "compute_ipc_ee_force",
-    "compute_ipc_pt_force_self",
-    "compute_ipc_ee_force_self",
     "compute_pt_dmin",
     "compute_ee_dmin",
     "compute_pt_dmin_face_side",
-    "compute_pt_dmin_self",
-    "compute_ee_dmin_self",
     "compute_pt_signed_distance",
 ]
 
@@ -62,13 +56,7 @@ if _ext is None:
 
 
 BVH = _ext.BVH
-compute_ipc_force = _ext.compute_ipc_force
-compute_ipc_ee_force = _ext.compute_ipc_ee_force
-compute_ipc_pt_force_self = _ext.compute_ipc_pt_force_self
-compute_ipc_ee_force_self = _ext.compute_ipc_ee_force_self
 compute_pt_dmin = _ext.compute_pt_dmin
 compute_ee_dmin = _ext.compute_ee_dmin
 compute_pt_dmin_face_side = _ext.compute_pt_dmin_face_side
-compute_pt_dmin_self = _ext.compute_pt_dmin_self
-compute_ee_dmin_self = _ext.compute_ee_dmin_self
 compute_pt_signed_distance = _ext.compute_pt_signed_distance
